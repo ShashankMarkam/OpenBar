@@ -44,7 +44,7 @@ var paperKinds = []string{"市价", "限价", "触发单"}
 var paperIcon = svg("<path d='M2.5 13.5h11M4.5 11V7.5M8 11V4M11.5 11V6'/><circle cx='11.5' cy='3.5' r='1.3'/>")
 
 func (a *application) orderSize() float64 {
-	if s := a.set.Paper.Size; slices.Contains(paperSizes, s) {
+	if s := a.set.Paper.Size; s > 0 && s <= 1 {
 		return s
 	}
 	return 1
@@ -117,6 +117,7 @@ func (a *application) onPrice(sym string, price float64) {
 func (a *application) changePaper(fn func(acct *paperAccount) bool) {
 	before := a.quotedSymbols()
 	if fn(&a.set.Paper.Acct) {
+		a.syncBook()
 		a.save()
 	}
 	if !slices.Equal(before, a.quotedSymbols()) {
@@ -162,11 +163,19 @@ func (a *application) paperOrder(side int) {
 		return
 	}
 	at := 0.0
+	if !a.set.Paper.Acct.allowsSymbol(a.symbol) {
+		f.err = lang.T("此品种不在账户的允许列表中")
+		return
+	}
 	if f.kind != 0 {
 		if at, ok = parsePrice(f.price); !ok {
 			f.err = lang.T("先填好挂单价格")
 			return
 		}
+	}
+	if msg := a.propBlocked(); msg != "" {
+		f.err = lang.F("模拟风控限制：%s", msg)
+		return
 	}
 	now := time.Now().UnixMilli()
 	a.changePaper(func(acct *paperAccount) bool {
@@ -228,7 +237,9 @@ func (a *application) setStops() bool {
 		}
 		*s.to = v
 	}
-	p.SL, p.TP, f.err = sl, tp, ""
+	acct.setStop(p.ID, true, sl, price)
+	acct.setStop(p.ID, false, tp, price)
+	f.err = ""
 	a.save()
 	return true
 }
@@ -244,10 +255,19 @@ func (a *application) resetPaper() {
 		return
 	}
 	open := acct.ReportOpen
-	*acct = newPaperAccount(money, acct.Leverage)
-	acct.ReportOpen = open
+	id := a.activeAccountID()
+	active := a.activeAccount()
+	oldCapital := active.Config.StartingBalance
+	active.Config.StartingBalance = money
+	if err := a.resetDemoAccount(id, true); err != nil {
+		active.Config.StartingBalance = oldCapital
+		f.err = err.Error()
+		return
+	}
+	a.set.Paper.Acct.ReportOpen = open
 	f.err = ""
 	a.setPopup(&f.lev, false)
+	a.syncBook()
 	a.save()
 }
 
@@ -418,8 +438,14 @@ func (a *application) paperSettingsMenu(t *ui.Theme, k palette) {
 		ui.Box().Style(mygostyle.Columns(mygostyle.Repeat(4, mygostyle.Fr(1))), mygostyle.GapX(4), mygostyle.GapY(4), mygostyle.Width(mygostyle.Fill)).Children(func() {
 			for _, l := range paperLeverages {
 				paperChoice(t, k, "paper-lev-"+leverageText(l), leverageText(l), l == acct.Leverage, acct.busy()).OnClick(func() {
-					acct.Leverage = l
-					a.save()
+					if cfg := a.activeConfig(); true {
+						cfg.Leverage = l
+						if err := a.editDemoAccount(a.activeAccountID(), cfg); err == nil {
+							a.set.Paper.Acct.Leverage = l
+							a.syncBook()
+							a.save()
+						}
+					}
 				})
 			}
 		})
@@ -461,6 +487,9 @@ func (a *application) paperOrderControls(t *ui.Theme, k palette, compact bool) {
 			for _, s := range paperSizes {
 				paperChoice(t, k, "paper-size-"+sizeText(s), sizeText(s), s == a.orderSize(), false).OnClick(func() {
 					a.set.Paper.Size = s
+					if acct := a.activeAccount(); acct != nil {
+						acct.Config.OrderSize = s
+					}
 					a.setPopup(&f.sizes, false)
 					a.save()
 				})

@@ -25,7 +25,9 @@ func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
-	hideAppFiles()
+	if !previewProfile() {
+		hideAppFiles()
+	}
 	file := settingsPath()
 	if file != "" {
 		if vault = secret.System(filepath.Dir(file)); onDevice {
@@ -47,8 +49,14 @@ func main() {
 	a.postModel = mygo.App.WhenReady
 	a.applyProxy()
 	a.east.MinuteHistory = true
-	a.upd = platformUpdates()
-	a.icons.dir = iconDir()
+	if previewProfile() {
+		if file != "" {
+			a.icons.dir = filepath.Join(filepath.Dir(file), "icons")
+		}
+	} else {
+		a.upd = platformUpdates()
+		a.icons.dir = iconDir()
+	}
 	a.notifyDesktop = func(title, body string) {
 		mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: body}).Show()
 	}
@@ -109,6 +117,28 @@ func main() {
 	}
 	a.saveXLSX = func(name string, data []byte) (string, error) {
 		return save(lang.T("导出 Excel 文件"), name, data, mygo.FileFilter{Name: "Excel", Extensions: []string{"xlsx"}})
+	}
+	a.savePDF = func(name string, data []byte) (string, error) {
+		return save(lang.T("导出 PDF 报告"), name, data, mygo.FileFilter{Name: "PDF", Extensions: []string{"pdf"}})
+	}
+	a.saveZip = func(name string, data []byte) (string, error) {
+		return save(lang.T("保存备份文件"), name, data, mygo.FileFilter{Name: "ZIP", Extensions: []string{"zip"}})
+	}
+	a.openZip = func() (string, []byte, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: lang.T("选择备份文件"), Filters: []mygo.FileFilter{{Name: "ZIP", Extensions: []string{"zip"}}}})
+		if err != nil || len(paths) == 0 {
+			return "", nil, err
+		}
+		data, err := os.ReadFile(paths[0])
+		return filepath.Base(paths[0]), data, err
+	}
+	a.openAttach = func() (string, []byte, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: lang.T("选择附件"), Filters: []mygo.FileFilter{{Name: lang.T("图片或文本"), Extensions: []string{"png", "jpg", "jpeg", "txt", "log", "csv", "pdf"}}}})
+		if err != nil || len(paths) == 0 {
+			return "", nil, err
+		}
+		data, err := os.ReadFile(paths[0])
+		return filepath.Base(paths[0]), data, err
 	}
 	jsonFiles := []mygo.FileFilter{{Name: "JSON", Extensions: []string{"json"}}}
 	a.syncer.saveFile = func(name string, data []byte) (string, error) {

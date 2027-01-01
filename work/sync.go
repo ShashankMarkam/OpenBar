@@ -295,6 +295,9 @@ func syncItems(s settings) (map[string]json.RawMessage, error) {
 	order("workspace", names)
 	names = nil
 	for i, t := range tabsOf(s) {
+		if t.Kind != "" {
+			continue
+		}
 		names = append(names, idName(t.ID))
 		put(tabPrefix+idName(t.ID), tabItem(t))
 		put(intervalPrefix+idName(t.ID), intervalsOf(t))
@@ -1194,6 +1197,7 @@ func (a *application) applyTabs(items map[string]syncItem) (wait bool) {
 		return true
 	}
 	a.captureTab()
+	page := a.wsPage
 	was := a.tabs[a.set.Tab]
 	at, active := shownIn(next, items, was)
 	oldLayout, oldSplits, oldCells := was.Layout, was.Splits, len(a.cells)
@@ -1263,7 +1267,9 @@ func (a *application) applyTabs(items map[string]syncItem) (wait bool) {
 		tabs = append(tabs, t)
 	}
 	for _, t := range a.tabs {
-		if !slices.Contains(tabs, t) {
+		if t.Kind != "" {
+			tabs = append(tabs, t)
+		} else if !slices.Contains(tabs, t) {
 			for _, c := range t.cells {
 				a.on(c, a.park)
 			}
@@ -1283,6 +1289,7 @@ func (a *application) applyTabs(items map[string]syncItem) (wait bool) {
 		a.phoneOneChart()
 	}
 	a.opening = false
+	a.wsPage = page
 	return false
 }
 
@@ -1309,6 +1316,7 @@ func (a *application) keepsCharts(next []tabSettings, items map[string]syncItem)
 	}
 	main := a.mainWindow()
 	cur := a.current()
+	cur.Tabs = slices.DeleteFunc(slices.Clone(cur.Tabs), func(t tabSettings) bool { return t.Kind != "" })
 	same := len(next) == len(cur.Tabs)
 	charts := func(t tabSettings) tabSettings { // a name changes none
 		t.Name = nil
@@ -1320,7 +1328,7 @@ func (a *application) keepsCharts(next []tabSettings, items map[string]syncItem)
 			(!joins || slices.Equal(intervalsOf(next[i]), intervalsOf(cur.Tabs[i])))
 	}
 	at, active := shownIn(next, items, a.tabs[a.set.Tab])
-	if same && at == a.set.Tab && active == main.active {
+	if same && next[at].ID == a.tabs[a.set.Tab].ID && active == main.active {
 		return false
 	}
 	if len(a.runningAutoRuns()) > 0 || slices.ContainsFunc(a.allCells(), func(c *cell) bool { return c.replay.active || c.replay.picking }) ||

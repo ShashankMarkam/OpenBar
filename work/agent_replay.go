@@ -186,10 +186,16 @@ func (a *application) replayFrom(p *replayPending) {
 	a.creating = nil
 	r := &a.replay
 	if !r.active {
-		*r = replayState{active: true, full: a.bars, sim: newPaperAccount(a.set.Paper.Acct.Initial, a.set.Paper.Acct.Leverage)}
+		id := randomID("rpl-")
+		sim := a.newReplaySim(id)
+		a.attachReplayHook(&sim, id)
+		*r = replayState{active: true, full: a.bars, sim: sim, sessionID: id, startBalance: sim.Initial}
 	}
 	r.picking, r.playing, r.pending = false, false, p
 	a.restoreReplay()
+	if r.active && !r.restoring() {
+		a.updateReplaySession()
+	}
 	a.syncReplays()
 	a.cell.repaintData()
 	a.publishUI()

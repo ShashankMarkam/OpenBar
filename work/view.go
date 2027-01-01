@@ -160,10 +160,28 @@ func (a *application) render() {
 				})
 			})
 		}
-		ui.DynamicOn(phone.Get, func(phone bool) {
-			a.phone = phone // before its parts are built, which read it
+		page := modelValue(a, func() string {
+			if a.chartWindow == a.mainWindow() {
+				return a.wsPage
+			}
+			return ""
+		})
+		type shell struct {
+			phone bool
+			page  string
+		}
+		ui.DynamicOn(func() shell { return shell{phone.Get(), page.Get()} }, func(shown shell) {
+			a.phone = shown.phone // before its parts are built, which read it
 			a.phoneOneChart()
-			if phone {
+			if shown.page != "" {
+				if !shown.phone {
+					a.workspaceTabBar(sk)
+				}
+				a.workspaceShell(sk, shown.page, shown.phone)
+				return
+			}
+			if shown.phone {
+				a.workspaceNav(sk, true)
 				a.phoneShell(sk, chart)
 				return
 			}
@@ -184,7 +202,6 @@ func (a *application) render() {
 
 // desktopShell is a window's tabs, top bar and columns around the charts.
 func (a *application) desktopShell(sk skin, chart func(), watchCol *ui.Signal[float32]) {
-	c := ui.Current()
 	region, paletteState := sk.region, sk.palette
 	type panels struct {
 		tools, book, gex, fold bool
@@ -193,31 +210,13 @@ func (a *application) desktopShell(sk skin, chart func(), watchCol *ui.Signal[fl
 	panelState := modelValue(a, func() panels {
 		return panels{a.set.DrawTools, a.set.OrderBook, a.set.GEX, a.set.Chart.WatchFolded, a.set.Chart.Watchlist}
 	})
-	layoutState := modelValue(a, func() tabSelection {
-		return tabSelection{a.set.Tab, a.maxed, a.set.Layout, a.cells[0]}
-	})
 	type marketSelection struct {
 		cell             *cell
 		symbol, interval string
 	}
 	shown := modelValue(a, func() marketSelection { cl := a.activeCell(); return marketSelection{cl, cl.symbol, cl.interval} })
-	tabs := modelValue(a, func() string {
-		var all strings.Builder
-		for i, tb := range a.tabs {
-			all.WriteString(tb.named() + "\x00" + a.tabSymbol(i) + "\x00")
-		}
-		return all.String()
-	})
-	region(func(t *ui.Theme, k palette) {
-		type strip struct {
-			tabs string // their names and markets
-			tab  int
-			bar  ui.TitleBar
-		}
-		ui.DynamicOn(func() strip {
-			return strip{tabs.Get(), layoutState.Get().tab, c.TitleBar().Get()}
-		}, func(state strip) { a.tabBar(t, k, state.bar) })
-	})
+	a.workspaceTabBar(sk)
+	a.workspaceNav(sk, false)
 	region(func(t *ui.Theme, k palette) {
 		type toolbarSelection struct {
 			market marketSelection

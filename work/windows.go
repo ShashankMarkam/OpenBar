@@ -223,14 +223,14 @@ func (a *application) openChartInWindow(c *cell) {
 // openTabInWindow moves tab i to a window of its own, its charts keeping
 // their bars and feeds. The last tab stays, a copy of it going instead.
 func (a *application) openTabInWindow(i int) {
-	if i < 0 || i >= len(a.tabs) {
+	if i < 0 || i >= len(a.tabs) || a.tabs[i].Kind != "" {
 		return
 	}
 	a.captureTab()
 	ts := a.tabs[i].tabSettings
 	ws := windowSettings{Key: a.newWindowKey(), tabSettings: ts}
 	var w *chartWindow
-	if len(a.tabs) == 1 {
+	if !a.canCloseTab(i) {
 		ws.Workspace = "" // the tab stays the saved layout
 		var cells []*cell
 		for _, cs := range ts.Charts {

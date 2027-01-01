@@ -315,6 +315,10 @@ func (a *application) saveSnapshot() {
 // drawn again as it shows, without the pointer's crosshair, its market and
 // bar size written in its top left corner.
 func (a *application) snapshot() ([]byte, error) {
+	return a.snapshotPNG(2)
+}
+
+func (a *application) snapshotPNG(scale float32) ([]byte, error) {
 	cl := a.activeCell()
 	r := cl.bounds
 	if r.W < 1 || r.H < 1 || len(cl.bars) == 0 {
@@ -334,7 +338,7 @@ func (a *application) snapshot() ([]byte, error) {
 				p.RichText(rr.X+14, rr.Y+9, 0, title)
 			})
 		})
-	}, int(r.W), int(r.H), 2)
+	}, int(r.W), int(r.H), scale)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return nil, err

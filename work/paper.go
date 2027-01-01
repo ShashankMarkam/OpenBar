@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strings"
 
 	"candle/market"
 )
@@ -142,6 +143,82 @@ type paperAccount struct {
 	LegacySymbol string  `json:"Symbol,omitzero"`
 	LegacyLast   float64 `json:"Last,omitzero"`
 	ReportOpen   bool    `json:"-"`
+	// LedgerID names this ledger's period or replay session, so journal
+	// trades stay attributed after a reset or account switch.
+	LedgerID string `json:",omitempty"`
+	// Execution costs of the owning demo account; zero values keep the
+	// original paperFeeRate and no slippage/spread for old files.
+	Currency       string   `json:",omitempty"`
+	FeeMode        string   `json:",omitempty"` // "", "percent", "perlot", "zero"
+	FeeRate        float64  `json:",omitempty"` // per side fraction for percent or empty mode
+	FeePerLot      float64  `json:",omitempty"`
+	LotSize        float64  `json:",omitempty"`
+	SlippageBps    float64  `json:",omitempty"`
+	SpreadBps      float64  `json:",omitempty"`
+	AllowedSymbols []string `json:",omitempty"`
+	// hook receives execution events for the journal; it is runtime-only and
+	// nil for direct account use in tests.
+	hook      *paperExecHook `json:"-"`
+	lastOrder int
+}
+
+// feeRate is the fee charged on qty*price: old ledgers keep paperFeeRate.
+func (a *paperAccount) feeRate() float64 {
+	switch a.FeeMode {
+	case "zero":
+		return 0
+	case "perlot":
+		if a.LotSize > 0 {
+			return 0
+		}
+	case "percent":
+		if a.FeeRate >= 0 && a.FeeRate <= 0.1 {
+			return a.FeeRate
+		}
+	}
+	if a.FeeRate > 0 {
+		return a.FeeRate
+	}
+	return paperFeeRate
+}
+
+func (a *paperAccount) feeFor(qty, price float64) float64 {
+	if a.FeeMode == "zero" {
+		return 0
+	}
+	if a.FeeMode == "perlot" && a.LotSize > 0 {
+		return qty / a.LotSize * a.FeePerLot
+	}
+	return qty * price * a.feeRate()
+}
+
+// execPrice moves a fill against the taker by the configured slippage and
+// half the spread; with neither set the price is unchanged.
+func (a *paperAccount) execPrice(side int, price float64) float64 {
+	bps := a.SlippageBps + a.SpreadBps/2
+	if bps <= 0 || !validPrice(price) {
+		return price
+	}
+	return price * (1 + float64(side)*bps/10000)
+}
+
+func (a *paperAccount) allowsSymbol(sym string) bool {
+	if len(a.AllowedSymbols) == 0 || sym == "" {
+		return true
+	}
+	u := strings.ToUpper(sym)
+	for _, pat := range a.AllowedSymbols {
+		pat = strings.ToUpper(strings.TrimSpace(pat))
+		switch {
+		case pat == u:
+			return true
+		case strings.HasSuffix(pat, "*") && strings.HasPrefix(u, strings.TrimSuffix(pat, "*")):
+			return true
+		case strings.HasPrefix(pat, "*") && strings.HasSuffix(u, strings.TrimPrefix(pat, "*")):
+			return true
+		}
+	}
+	return false
 }
 
 func newPaperAccount(initial, leverage float64) paperAccount {
@@ -152,14 +229,6 @@ func newPaperAccount(initial, leverage float64) paperAccount {
 		leverage = 1
 	}
 	return paperAccount{Initial: initial, Leverage: leverage, Cash: initial, PeakEquity: initial, Curve: []float64{initial}}
-}
-
-// reset starts the account over with its money and leverage, its report
-// left as it is.
-func (a *paperAccount) reset() {
-	open := a.ReportOpen
-	*a = newPaperAccount(a.Initial, a.Leverage)
-	a.ReportOpen = open
 }
 
 // fix makes an account read from a file one to trade with.
@@ -319,7 +388,7 @@ func (a *paperAccount) liquidation(sym string) (at float64, falling bool) {
 
 // add opens a position of qty in sym on side at price, the fee paid.
 func (a *paperAccount) add(sym string, side int, qty, price float64, t int64) {
-	fee := qty * price * paperFeeRate
+	fee := a.feeFor(qty, price)
 	a.Cash -= fee
 	a.Seq++
 	a.Positions = append(a.Positions, paperPosition{ID: a.Seq, Symbol: sym, Side: side, Qty: qty, Entry: price, Fee: fee, Time: t})
@@ -338,18 +407,24 @@ func (a *paperAccount) close(id int, price float64, t int64, why paperExit) bool
 	if p == nil || !validPrice(price) {
 		return false
 	}
-	gross := p.gain(price)
-	fee := p.Qty * price * paperFeeRate
+	pos := *p
+	price = a.execPrice(-pos.Side, price)
+	gross := pos.gain(price)
+	fee := a.feeFor(pos.Qty, price)
 	a.Cash += gross - fee
-	a.Trades = append(a.Trades, paperTrade{
-		ID: len(a.Trades) + 1, Symbol: p.Symbol, Side: p.Side, Qty: p.Qty, Entry: p.Entry, Exit: price,
-		Fee: p.Fee + fee, PnL: gross - p.Fee - fee, ReturnPct: p.movePct(price),
-		EntryTime: p.Time, ExitTime: t, Why: why,
-	})
-	sym := p.Symbol
+	tr := paperTrade{
+		ID: len(a.Trades) + 1, Symbol: pos.Symbol, Side: pos.Side, Qty: pos.Qty, Entry: pos.Entry, Exit: price,
+		Fee: pos.Fee + fee, PnL: gross - pos.Fee - fee, ReturnPct: pos.movePct(price),
+		EntryTime: pos.Time, ExitTime: t, Why: why,
+	}
+	a.Trades = append(a.Trades, tr)
+	sym := pos.Symbol
 	a.Positions = slices.DeleteFunc(a.Positions, func(q paperPosition) bool { return q.ID == id })
 	a.Curve = append(a.Curve, a.Cash)
 	a.mark(sym, price)
+	if a.hook != nil {
+		a.hook.positionClosed(a, pos, tr, why, gross-pos.Fee-fee)
+	}
 	return true
 }
 
@@ -367,15 +442,21 @@ func (a *paperAccount) closeAll(sym string, side int, price float64, t int64, wh
 // fill opens a position of qty in sym on side at price, no more than the
 // buying power takes: an order filling. False for none.
 func (a *paperAccount) fill(sym string, side int, qty, price float64, t int64) bool {
-	if side != 1 && side != -1 || !validPrice(price) {
+	if side != 1 && side != -1 || !validPrice(price) || !a.allowsSymbol(sym) {
 		return false
 	}
-	qty = min(qty, a.buyingPower(sym, price)/(price*(1+paperFeeRate)))
+	price = a.execPrice(side, price)
+	qty = min(qty, a.buyingPower(sym, price)/(price*(1+a.feeRate())))
 	if qty*price < 1e-6 {
 		return false
 	}
+	order := a.lastOrder
+	a.lastOrder = 0
 	a.add(sym, side, qty, price, t)
 	a.mark(sym, price)
+	if a.hook != nil && len(a.Positions) > 0 {
+		a.hook.positionOpened(a, a.Positions[len(a.Positions)-1], price, t, order)
+	}
 	return true
 }
 
@@ -385,7 +466,7 @@ func (a *paperAccount) sizeAt(sym string, size, price float64) float64 {
 	if !validPrice(price) {
 		return 0
 	}
-	return size * a.buyingPower(sym, price) / (price * (1 + paperFeeRate))
+	return size * a.buyingPower(sym, price) / (price * (1 + a.feeRate()))
 }
 
 // reverse closes what is open in sym, all on one side, and opens the other
@@ -402,18 +483,33 @@ func (a *paperAccount) reverse(sym string, price float64, t int64) bool {
 
 // place has an order of kind in sym wait for price, sized at mark now.
 func (a *paperAccount) place(sym string, kind orderKind, side int, size, price, mark float64, t int64) bool {
+	if !a.allowsSymbol(sym) {
+		return false
+	}
 	a.mark(sym, mark)
 	qty := a.sizeAt(sym, size, mark)
 	if side != 1 && side != -1 || !validPrice(price) || qty <= 0 {
 		return false
 	}
 	a.Seq++
-	a.Orders = append(a.Orders, paperOrder{ID: a.Seq, Symbol: sym, Kind: kind, Side: side, Qty: qty, Price: price, Placed: t})
+	o := paperOrder{ID: a.Seq, Symbol: sym, Kind: kind, Side: side, Qty: qty, Price: price, Placed: t}
+	a.Orders = append(a.Orders, o)
+	if a.hook != nil {
+		a.hook.orderPlaced(a, o)
+	}
 	return true
 }
 
 func (a *paperAccount) cancel(id int) {
-	a.Orders = slices.DeleteFunc(a.Orders, func(o paperOrder) bool { return o.ID == id })
+	i := slices.IndexFunc(a.Orders, func(o paperOrder) bool { return o.ID == id })
+	if i < 0 {
+		return
+	}
+	o := a.Orders[i]
+	a.Orders = slices.Delete(slices.Clone(a.Orders), i, i+1)
+	if a.hook != nil {
+		a.hook.orderCanceled(a, o)
+	}
 }
 
 // stopFits is whether at may be a stop-loss (loss) or take-profit of a
@@ -435,10 +531,15 @@ func (a *paperAccount) setStop(id int, loss bool, at, now float64) bool {
 	if p == nil || at != 0 && !stopFits(p.Side, loss, at, now) {
 		return false
 	}
+	old := p.TP
 	if loss {
+		old = p.SL
 		p.SL = at
 	} else {
 		p.TP = at
+	}
+	if a.hook != nil && old != at {
+		a.hook.stopChanged(a, *p, loss, old, at)
 	}
 	return true
 }
@@ -517,9 +618,21 @@ func (a *paperAccount) onBar(sym string, b market.Bar) (filled bool) {
 			continue
 		}
 		a.cancel(o.ID)
+		a.lastOrder = o.ID
 		if a.fill(sym, o.Side, o.Qty, at, b.T) {
 			filled = true
 		}
+		a.lastOrder = 0
+	}
+	if a.hook != nil {
+		lo, hi := b.L, b.H
+		if !validPrice(lo) {
+			lo = b.C
+		}
+		if !validPrice(hi) {
+			hi = b.C
+		}
+		a.hook.observe(a, sym, hi, lo, b.T)
 	}
 	a.mark(sym, b.C)
 	return filled

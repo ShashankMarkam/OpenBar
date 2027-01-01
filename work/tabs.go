@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -34,7 +35,8 @@ const (
 	trafficLightY = (tabBarHeight - 14) / 2
 )
 
-// tabLabel is what tab i is called: the name the user gave it, else its market.
+// tabLabel is what tab i is called: the name the user gave it, else its market
+// or workspace page.
 func (a *application) tabLabel(i int) string {
 	if name := a.tabs[i].named(); name != "" {
 		return name
@@ -64,6 +66,9 @@ func (a *application) nameTab(t *tab, name string) {
 // tabMarket is the market tab i shows, or 标签 and its number for one with no
 // market at all.
 func (a *application) tabMarket(i int) string {
+	if i >= 0 && i < len(a.tabs) && a.tabs[i].Kind != "" {
+		return pageName(a.tabs[i].Kind)
+	}
 	if sym := a.tabSymbol(i); sym != "" {
 		base, _ := a.names(sym)
 		return base
@@ -112,7 +117,12 @@ func fixTabs(s *settings) {
 	ids := map[int64]bool{0: true}
 	for i := range s.Tabs {
 		t := &s.Tabs[i]
-		t.fix()
+		if !validPage(t.Kind) {
+			t.Kind = ""
+		}
+		if t.Kind == "" {
+			t.fix()
+		}
 		if t.ID == 0 {
 			t.ID = int64(i + 1)
 		}
@@ -122,15 +132,18 @@ func fixTabs(s *settings) {
 		ids[t.ID] = true
 		t.Deck = s.tabDeck(t.Deck)
 	}
-	// The fields above are the tab shown's: a file torn between the two
-	// keeps the charts it has.
+	if s.Tabs[s.Tab].Kind != "" {
+		s.Tab = slices.IndexFunc(s.Tabs, func(t tabSettings) bool { return t.Kind == "" })
+		if s.Tab < 0 {
+			s.Tab = len(s.Tabs)
+			s.Tabs = append(s.Tabs, tabSettings{ID: nextID(0)})
+		}
+	}
+	// The compatibility fields describe the last active chart tab.
 	s.Tabs[s.Tab].Layout, s.Tabs[s.Tab].Charts = s.Layout, s.Charts
 	s.Tabs[s.Tab].Active, s.Tabs[s.Tab].Sync = s.Active, s.Sync
 	s.Tabs[s.Tab].Splits = s.Splits[layoutIDOf(s.Layout)]
 	s.Tabs[s.Tab].Deck = s.tabDeck(nil)
-	// But for the saved layout: a file from before the tabs had theirs names
-	// the one opened last, which the charts may have left since, and autosave
-	// would write over it.
 	s.Workspace = s.Tabs[s.Tab].Workspace
 }
 
@@ -185,7 +198,7 @@ func (a *application) captureTab() {
 		return
 	}
 	i := a.set.Tab
-	if i < 0 || i >= len(a.tabs) {
+	if i < 0 || i >= len(a.tabs) || a.tabs[i].Kind != "" {
 		return
 	}
 	t := a.tabs[i]
@@ -204,7 +217,17 @@ func (a *application) captureTab() {
 // and the watchlist are its own, and its charts, kept while it was away, show
 // again.
 func (a *application) showTab(i int) {
-	if i < 0 || i >= len(a.tabs) || i == a.set.Tab {
+	if i < 0 || i >= len(a.tabs) {
+		return
+	}
+	if kind := a.tabs[i].Kind; kind != "" {
+		a.wsPage = kind
+		a.publishUI()
+		return
+	}
+	a.wsPage = ""
+	if i == a.set.Tab {
+		a.publishUI()
 		return
 	}
 	a.captureTab()
@@ -214,11 +237,12 @@ func (a *application) showTab(i int) {
 // stepTab shows the tab by places along the strip, around from its end to its
 // start: -1 for the one before.
 func (a *application) stepTab(by int) {
-	a.showTab((a.set.Tab + by + len(a.tabs)) % len(a.tabs))
+	a.showTab((a.visibleTab() + by + len(a.tabs)) % len(a.tabs))
 }
 
 // showCaptured shows tab i, the one shown kept already.
 func (a *application) showCaptured(i int) {
+	a.wsPage = ""
 	t := a.tabs[i]
 	for _, c := range a.cells {
 		c.dispCache = displayBarCache{}
@@ -342,7 +366,7 @@ func (a *application) insertTab(i int, ts tabSettings) int {
 // closeTab drops tab i, its charts stopping their feeds unless another
 // chart takes them; the last tab stays.
 func (a *application) closeTab(i int) {
-	if len(a.tabs) <= 1 || i < 0 || i >= len(a.tabs) {
+	if !a.canCloseTab(i) {
 		return
 	}
 	if i == a.set.Tab {
@@ -357,6 +381,9 @@ func (a *application) closeTab(i int) {
 
 // dropTab takes tab i, one of several, off the strip, its charts as they are.
 func (a *application) dropTab(i int) {
+	if a.tabs[i].Kind != "" && a.tabs[i].Kind == a.wsPage {
+		a.wsPage = ""
+	}
 	a.tabs = slices.Delete(a.tabs, i, i+1)
 	a.set.Tabs = slices.Delete(slices.Clone(a.set.Tabs), i, i+1)
 	switch {
@@ -364,7 +391,11 @@ func (a *application) dropTab(i int) {
 		a.set.Tab--
 	case i == a.set.Tab: // the next shows, or the one before the last
 		a.set.Tab = -1
-		a.showCaptured(min(i, len(a.tabs)-1))
+		next := min(i, len(a.tabs)-1)
+		if a.tabs[next].Kind != "" {
+			next = slices.IndexFunc(a.tabs, func(t *tab) bool { return t.Kind == "" })
+		}
+		a.showCaptured(next)
 		return
 	}
 	a.save()
@@ -390,7 +421,7 @@ type tabDrag struct{ i int }
 // openSymbolForTab has the symbol search pick the market tab i shows: a click
 // on the tab shown, or the + of a new one.
 func (a *application) openSymbolForTab(i int) {
-	if i < 0 || i >= len(a.tabs) {
+	if i < 0 || i >= len(a.tabs) || a.tabs[i].Kind != "" {
 		return
 	}
 	if i != a.set.Tab {
@@ -429,6 +460,29 @@ func (a *application) tabAdds(ts tabSettings) {
 
 var closeIcon = svg("<path d='M4 4l8 8M12 4l-8 8'/>")
 
+func (a *application) workspaceTabBar(sk skin) {
+	c := ui.Current()
+	type selection struct {
+		tabs string
+		tab  int
+	}
+	state := modelValue(a, func() selection {
+		var all strings.Builder
+		for i, tb := range a.tabs {
+			all.WriteString(tb.Kind + "\x00" + tb.named() + "\x00" + a.tabSymbol(i) + "\x00")
+		}
+		return selection{all.String(), a.visibleTab()}
+	})
+	sk.region(func(t *ui.Theme, k palette) {
+		type strip struct {
+			selection
+			bar ui.TitleBar
+		}
+		ui.DynamicOn(func() strip { return strip{state.Get(), c.TitleBar().Get()} },
+			func(shown strip) { a.tabBar(t, k, shown.bar) })
+	})
+}
+
 // tabBar is the strip on the window's top, over the toolbar: a click shows a
 // tab, × closes it, and + adds one. It stays clear of the window's buttons,
 // and drags the window past its tabs.
@@ -439,11 +493,22 @@ func (a *application) tabBar(t *ui.Theme, k palette, bar ui.TitleBar) {
 	}
 	// Left to right in every language, as the window's own buttons.
 	ui.Row().Key("tab-bar").Direction(ui.LeftToRight).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(max(bar.Height, tabBarHeight)), mygostyle.NoShrink(true), mygostyle.Padding(0, bar.Right, 0, left), mygostyle.Align(mygostyle.End), mygostyle.Background(k.strip)).Children(func() {
-		lit := ui.NewSignal(false) // the tab before is shown or hovered: no line between
-		for i := range a.tabs {
-			lit = a.tabButton(t, k, i, lit)
-		}
-		a.tabAddButton(t, k)
+		size := ui.Current().Size()
+		workspace := slices.ContainsFunc(a.tabs, func(t *tab) bool { return t.Kind != "" })
+		ui.DynamicOn(func() bool {
+			return workspace && size.Get().Width-left-bar.Right < float32(len(a.tabs))*tabMinWidth+75
+		}, func(compact bool) {
+			lit := ui.NewSignal(false)
+			if compact {
+				a.tabButton(t, k, a.visibleTab(), lit)
+				a.workspaceTabChooser(t, k)
+			} else {
+				for i := range a.tabs {
+					lit = a.tabButton(t, k, i, lit)
+				}
+			}
+			a.tabAddButton(t, k)
+		})
 		// Left over: the room to drag the window by.
 		ui.Box().Style(mygostyle.Grow(1), mygostyle.Height(mygostyle.Fill)).DragWindow()
 		if a.hasGoogleAccount() {
@@ -452,9 +517,30 @@ func (a *application) tabBar(t *ui.Theme, k palette, bar ui.TitleBar) {
 	})
 }
 
+func (a *application) workspaceTabChooser(t *ui.Theme, k palette) {
+	b := ui.ButtonBase().Label(lang.T("切换标签")).Tooltip(lang.T("切换标签")).
+		Style(mygostyle.Height(28), mygostyle.Width(28), mygostyle.NoShrink(true), mygostyle.Align(mygostyle.Center),
+			mygostyle.Justify(mygostyle.Center), mygostyle.Margin(0, 0, 4, 0))
+	b.Children(func() { ui.Text("▾").Style(mygostyle.TextColor(t.TextMuted)) })
+	b.OnClick(func() { a.setPopup(&a.wsTabMenu, !a.wsTabMenu) })
+	a.popover(b, a.popup(&a.wsTabMenu), func(panel ui.Element, m *menuKeys) {
+		panel.Style(mygostyle.Width(230), mygostyle.MaxHeight(360))
+		ui.ScrollView().Style(mygostyle.Width(mygostyle.Fill), mygostyle.MaxHeight(340)).Children(func() {
+			for i := range a.tabs {
+				item := m.row(ui.Row().Style(mygostyle.MinHeight(30), mygostyle.Width(mygostyle.Fill), mygostyle.Align(mygostyle.Center),
+					mygostyle.Padding(0, 8), mygostyle.Hover(mygostyle.Background(k.hover))).Label(lang.F("显示标签 %s", a.tabLabel(i))))
+				item.Children(func() {
+					ui.Text(a.tabLabel(i)).Style(mygostyle.FontSize(13), mygostyle.SingleLine(true))
+				})
+				item.OnClick(func() { a.setPopup(&a.wsTabMenu, false); a.showTab(i) })
+			}
+		})
+	})
+}
+
 // tabSymbol is the market tab i shows: the one its active chart has.
 func (a *application) tabSymbol(i int) string {
-	if i < 0 || i >= len(a.tabs) {
+	if i < 0 || i >= len(a.tabs) || a.tabs[i].Kind != "" {
 		return ""
 	}
 	if i == a.set.Tab && a.active >= 0 && a.active < len(a.cells) {
@@ -521,18 +607,21 @@ func (a *application) tabButton(t *ui.Theme, k palette, i int, afterLit *ui.Sign
 	tb := a.tabs[i]
 	label := a.tabLabel(i)
 	root := tabLayoutOf(tb.Layout).root
-	shown := i == a.set.Tab
+	selected := a.visibleTab()
+	shown := i == selected
 	width := modelValue(a, func() float32 { return float32(a.set.Chart.tabWidth()) })
 	slot := ui.Box().Key(fmt.Sprintf("tab-%d", i)).Style(mygostyle.Width(width.Get), mygostyle.MinWidth(tabMinWidth), mygostyle.Shrink(1), mygostyle.Height(tabHeight), mygostyle.Cursor(mygostyle.CursorPointer)).Label(lang.F("显示标签 %s", label)).
 		Tooltip(lang.T("点击换品种，拖动调整顺序，中键关闭")).Drag(tabDrag{i})
 	slot.OnDrop(func(got tabDrag, _ ui.Point) { a.moveTab(got.i, i) })
 	slot.ContextMenu(a.menu(func(m *ui.Menu) {
-		m.Item(lang.T("重命名标签…")).ID("tab-rename").OnClick(func() {
-			a.naming = naming{what: "tab", old: tb.named(), text: tb.named(), tab: tb}
-			a.publishUI()
-		})
-		m.Item(lang.T("移到新窗口")).ID("tab-window").OnClick(func() { a.post(func() { a.openTabInWindow(i) }) })
-		m.Item(lang.T("关闭标签")).ID("tab-close").Disabled(len(a.tabs) < 2).OnClick(func() { a.closeTab(i) })
+		if tb.Kind == "" {
+			m.Item(lang.T("重命名标签…")).ID("tab-rename").OnClick(func() {
+				a.naming = naming{what: "tab", old: tb.named(), text: tb.named(), tab: tb}
+				a.publishUI()
+			})
+			m.Item(lang.T("移到新窗口")).ID("tab-window").OnClick(func() { a.post(func() { a.openTabInWindow(i) }) })
+		}
+		m.Item(lang.T("关闭标签")).ID("tab-close").Disabled(!a.canCloseTab(i)).OnClick(func() { a.closeTab(i) })
 	}))
 	lit := ui.NewSignal(shown)
 	slot.Group().OnHover(func(over bool) { lit.Set(shown || over) })
@@ -552,10 +641,10 @@ func (a *application) tabButton(t *ui.Theme, k palette, i int, afterLit *ui.Sign
 		if !shown {
 			// Clear of the tab shown's foot, where it curves into this one.
 			l, r := float32(2), float32(2)
-			if i == a.set.Tab+1 {
+			if i == selected+1 {
 				l = tabRound
 			}
-			if i == a.set.Tab-1 {
+			if i == selected-1 {
 				r = tabRound
 			}
 			ui.Box().Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(l), mygostyle.Right(r), mygostyle.Top(0), mygostyle.Bottom(4), mygostyle.Radius(6), mygostyle.GroupHover(mygostyle.Background(k.hover)))
@@ -569,7 +658,7 @@ func (a *application) tabButton(t *ui.Theme, k palette, i int, afterLit *ui.Sign
 				a.symIcon(sym, 18)
 			}
 			a.tabText(t, k, i, sym)
-			if len(a.tabs) > 1 {
+			if a.canCloseTab(i) {
 				legendButton(t, k, fmt.Sprintf("tab-close-%d", i), lang.F("关闭标签 %s", label), closeIcon).OnClick(func() {
 					a.closeTab(i)
 				})
@@ -596,7 +685,7 @@ func (a *application) tabButton(t *ui.Theme, k palette, i int, afterLit *ui.Sign
 		}
 	})
 	slot.OnClick(func() {
-		if shown {
+		if shown && tb.Kind == "" {
 			a.openSymbolForTab(i)
 		} else {
 			a.showTab(i)

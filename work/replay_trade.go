@@ -18,22 +18,48 @@ import (
 // now: the newest bar's close, a part of a bar's while stepping by smaller
 // ones. With no buying power left for it, it says so.
 func (a *application) replayOrder(side int) {
-	defer a.publishUI()
+	defer func() { a.updateReplaySession(); a.publishUI() }()
 	if !a.replay.active || len(a.bars) == 0 {
+		return
+	}
+	if a.replay.tradedThrough != 0 && a.replayAt() < a.replay.tradedThrough {
+		a.notify(lang.T("请前进到该回放账户最近的交易时间。"), "")
+		return
+	}
+	if !a.replay.sim.allowsSymbol(a.symbol) {
+		a.notify(lang.T("此品种不在账户的允许列表中"), "")
+		return
+	}
+	if msg := a.propBlocked(); msg != "" {
+		a.notify(lang.F("模拟风控限制：%s", msg), "")
 		return
 	}
 	if !a.replay.sim.open("", side, a.orderSize(), a.bars[len(a.bars)-1].C, a.replayAt()) {
 		a.notify(lang.T("可用保证金不够，开不了新仓"), "")
+		return
 	}
+	a.keepReplayTrade()
 }
 
 // replayFlatten closes every position at the replay's price now.
 func (a *application) replayFlatten() {
-	defer a.publishUI()
+	defer func() { a.updateReplaySession(); a.publishUI() }()
 	if !a.replay.active || len(a.bars) == 0 {
 		return
 	}
-	a.replay.sim.closeAll("", 0, a.bars[len(a.bars)-1].C, a.replayAt(), exitManual)
+	if a.replay.tradedThrough != 0 && a.replayAt() < a.replay.tradedThrough {
+		a.notify(lang.T("请前进到该回放账户最近的交易时间。"), "")
+		return
+	}
+	if a.replay.sim.closeAll("", 0, a.bars[len(a.bars)-1].C, a.replayAt(), exitManual) {
+		a.keepReplayTrade()
+	}
+}
+
+func (a *application) keepReplayTrade() {
+	if at := a.replayAt(); a.replay.tradedThrough == 0 || at > a.replay.tradedThrough {
+		a.replay.tradedThrough = at
+	}
 }
 
 // holding is what the account holds, to tell a change of it.
@@ -461,11 +487,25 @@ func (a *application) buildPaperReportDialog(t *ui.Theme, k palette) {
 			}
 			ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(56), mygostyle.NoShrink(true), mygostyle.Padding(0, side), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center), mygostyle.BorderColor(k.line), mygostyle.BorderWidth(1, 0, 0, 0)).Children(func() {
 				finger(ui.Button(lang.T("重置模拟账户")).Key("replay-reset-sim")).OnClick(func() {
-					sim.reset()
-					a.publishUI()
 					if live {
-						a.save()
+						if err := a.resetDemoAccount(a.activeAccountID(), false); err != nil {
+							a.notify(err.Error(), "")
+						} else {
+							a.set.Paper.Acct.ReportOpen = true
+						}
+					} else if sim.busy() {
+						a.notify(lang.T("账户还有持仓或挂单，请先平仓撤单或确认强制重置"), "")
+					} else {
+						r := &a.replay
+						a.endReplaySession(r.sessionID, r.sim, a.symbol, a.interval)
+						r.sessionID = randomID("rpl-")
+						r.sim = a.newReplaySim(r.sessionID)
+						r.startBalance, r.tradedThrough = r.sim.Initial, 0
+						r.sim.ReportOpen = true
+						a.attachReplayHook(&r.sim, r.sessionID)
+						a.updateReplaySession()
 					}
+					a.publishUI()
 				})
 				finger(ui.Button(lang.T("导出 Excel")).Key("replay-report-export-excel").Label(lang.T("把模拟交易记录导出为 Excel 文件"))).OnClick(func() {
 					a.exportPaperTradingExcel(sim, a.symbol)

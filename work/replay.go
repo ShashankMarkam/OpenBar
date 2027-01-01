@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,12 +63,13 @@ type replayState struct {
 	// bars from the cut's on, once they came, subCut the newest shown.
 	// stepping while they are asked for; stepGen tells the answer for the
 	// asking now from an older one.
-	step     string
-	sub      []market.Bar
-	subCut   int
-	stepping bool
-	stepGen  int
-	stepMenu bool
+	step        string
+	sub         []market.Bar
+	subCut      int
+	restoredSub bool // persisted partial candle; wait for step data instead of showing it whole
+	stepping    bool
+	stepGen     int
+	stepMenu    bool
 	// pending, while the bars of a timeframe switched to are on their way,
 	// is where the replay had got to, to cut them there once they come.
 	pending *replayPending
@@ -90,6 +92,12 @@ type replayState struct {
 	ahead []market.Bar
 	upTo  int64
 	newer bool
+	// sessionID and startBalance identify this replay portfolio in the demo
+	// account's replay history: see accounts.go.
+	sessionID     string
+	startBalance  float64
+	tradedThrough int64 // last historical candle processed by this portfolio
+	savedEvent    int64 // journal sequence at the last persisted replay checkpoint
 }
 
 // replayPending is a replay carried to another timeframe: the time it had
@@ -104,6 +112,7 @@ type replayPending struct {
 	// after as far as its own bars of that size make it (ownForming).
 	other          bool
 	historySession market.Instrument // explicit session, when carrying a local history replay
+	saved          bool              // the visible sub-bars stored by a saved replay portfolio
 }
 
 // forOther is p for a chart of another market.
@@ -396,7 +405,10 @@ func (a *application) cutAt(i int) {
 		return
 	}
 	if starting {
-		r.sim = newPaperAccount(a.set.Paper.Acct.Initial, a.set.Paper.Acct.Leverage)
+		r.sessionID = randomID("rpl-")
+		r.sim = a.newReplaySim(r.sessionID)
+		r.startBalance = r.sim.Initial
+		a.attachReplayHook(&r.sim, r.sessionID)
 	}
 	r.sub, r.subCut, r.stepping = nil, 0, false
 	r.stepGen++
@@ -404,6 +416,10 @@ func (a *application) cutAt(i int) {
 	r.active, r.picking, r.playing, r.pickAt = true, false, false, 0
 	r.loopFrom, r.loopTo = 0, 0
 	a.bars = slices.Clone(r.full[:r.cut+1])
+	if starting && r.sessionID != "" {
+		a.saveReplaySession(replaySession{ID: r.sessionID, AccountID: a.activeAccountID(), Symbol: a.symbol, Interval: a.interval,
+			Cursor: r.full[r.cut].T, StartBalance: r.startBalance, Status: "active", Sim: r.sim})
+	}
 	r.sim.mark("", a.bars[len(a.bars)-1].C)
 	a.view.offset, a.scale = a.home(), prices{}
 	for _, pv := range a.paneViews {
@@ -425,7 +441,8 @@ func (a *application) carriedReplay(iv string) replayState {
 	if to, _ := intervalOf(iv); !ok || !formsBars(s.ms, to.ms) {
 		step = ""
 	}
-	return replayState{active: true, sim: r.sim, step: step, stepGen: r.stepGen + 1, pending: p, loopFrom: r.loopFrom, loopTo: r.loopTo}
+	return replayState{active: true, sim: r.sim, step: step, stepGen: r.stepGen + 1, pending: p, loopFrom: r.loopFrom, loopTo: r.loopTo,
+		sessionID: r.sessionID, startBalance: r.startBalance}
 }
 
 // formsBars is whether bars step ms long make whole ones of ms: 5 minutes are
@@ -623,6 +640,8 @@ func (a *application) restoreReplay() {
 		s, ok := intervalOf(p.step)
 		finer := ok && formsBars(s.ms, a.intervalMs())
 		switch {
+		case p.saved && finer && after > from:
+			sub, subCut = slices.Clone(p.bars[from:after]), after-1-from
 		case p.other:
 			j, m := i, p.moment()
 			for i >= 0 && !m.closedFor(a.replayHistorySession(a.symbol), r.full[i], next, a.interval) {
@@ -655,6 +674,7 @@ func (a *application) restoreReplay() {
 	a.bars = slices.Clone(r.full[:i+1])
 	if sub != nil {
 		r.sub, r.subCut = sub, subCut
+		r.restoredSub = p.saved
 		if r.lead == nil { // one following steps by nothing: its lead's steps cut it
 			r.step = p.step
 		}
@@ -1011,7 +1031,7 @@ func (a *application) replayStep(by int) bool {
 		lead.replay.playing = false
 		return a.onCell(lead, func() bool { return a.replayStep(by) })
 	}
-	defer func() { a.replayAhead(); a.syncReplays(); a.cell.repaintData(); a.publishUI() }()
+	defer func() { a.replayAhead(); a.syncReplays(); a.updateReplaySession(); a.cell.repaintData(); a.publishUI() }()
 	r := &a.replay
 	if !r.active || r.stepping || r.restoring() {
 		return false
@@ -1030,11 +1050,16 @@ func (a *application) replayStep(by int) bool {
 			}
 			return false
 		}
-		for _, b := range r.sub[min(r.subCut+1, i+1) : i+1] {
-			r.sim.onBar("", b)
+		if i < r.subCut {
+			r.subCut = i
+			a.showSub()
+			return true
 		}
-		r.subCut = i
-		a.showSub()
+		for j := r.subCut + 1; j <= i; j++ {
+			r.subCut = j
+			a.showSub()
+			r.tradeThrough(r.sub[j])
+		}
 		return true
 	}
 	cut := min(max(r.cut+by, min(r.firstCut(), r.cut)), len(r.full)-1)
@@ -1042,15 +1067,27 @@ func (a *application) replayStep(by int) bool {
 		return false
 	}
 	if cut > r.cut {
-		for _, b := range r.full[r.cut+1 : cut+1] {
-			r.sim.onBar("", b)
+		for j := r.cut + 1; j <= cut; j++ {
+			b := r.full[j]
+			a.bars = append(a.bars, b)
+			r.cut = j
+			r.tradeThrough(b)
 		}
-		a.bars = append(a.bars, r.full[r.cut+1:cut+1]...)
 	} else {
 		a.bars = a.bars[:cut+1]
 	}
 	r.cut = cut
 	return true
+}
+
+func (r *replayState) tradeThrough(bar market.Bar) {
+	if r.tradedThrough != 0 && bar.T <= r.tradedThrough {
+		return
+	}
+	if r.sim.busy() {
+		r.tradedThrough = bar.T
+	}
+	r.sim.onBar("", bar)
 }
 
 // exitReplay shows the market as it is now, every bar that came meanwhile
@@ -1077,8 +1114,23 @@ func (a *application) leaveReplay() {
 		a.bars = a.live()
 		a.view.offset, a.scale = a.home(), prices{}
 	}
+	if r.active && r.sessionID != "" {
+		a.endReplaySession(r.sessionID, r.sim, a.symbol, a.interval)
+	}
 	a.replay = replayState{}
 	a.cell.repaintData()
+}
+
+// endReplaySession keeps a finished replay in its account's history.
+func (a *application) endReplaySession(id string, sim paperAccount, sym, iv string) {
+	sim.hook = nil
+	if s, ok := a.replaySessionByID(id); ok {
+		s.Sim = sim
+		s.Status = "ended"
+		s.Symbol = cmp.Or(s.Symbol, sym)
+		s.Interval = cmp.Or(s.Interval, iv)
+		a.saveReplaySession(s)
+	}
 }
 
 // togglePlay plays the replay, or pauses it.
@@ -1087,6 +1139,7 @@ func (a *application) togglePlay(now time.Time) {
 	r := &a.replay
 	if r.playing {
 		r.playing = false
+		a.updateReplaySession()
 		return
 	}
 	if r.atEnd() || r.restoring() {
