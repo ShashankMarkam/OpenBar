@@ -65,6 +65,7 @@ type paperPosition struct {
 	Fee    float64 `json:",omitempty"`
 	Time   int64   `json:",omitempty"` // opened, Unix ms
 	SL, TP float64 `json:",omitempty"`
+	EntrySnapshot string `json:",omitempty"`
 }
 
 // gain is the position's gain at price, its fees aside.
@@ -106,6 +107,9 @@ type paperTrade struct {
 	EntryTime int64
 	ExitTime  int64
 	Why       paperExit `json:",omitempty"`
+	PositionID int `json:",omitempty"`
+	SL, TP float64 `json:",omitempty"`
+	EntrySnapshot, ExitSnapshot, Note, Tags string `json:",omitempty"`
 }
 
 // market is the symbol the trade was in: a replay's is the chart's, a live
@@ -121,6 +125,9 @@ func (tr paperTrade) market(live bool, chart string) string {
 // initial money, less every fee paid, with every closed trade's gain or
 // loss; its equity at a price adds the open positions'.
 type paperAccount struct {
+	DemoID, ReplayID uint64 `json:",omitempty"`
+	CustomFee bool `json:",omitempty"`
+	FeeRate float64 `json:",omitempty"`
 	Initial   float64
 	Leverage  float64
 	Cash      float64
@@ -156,10 +163,16 @@ func newPaperAccount(initial, leverage float64) paperAccount {
 
 // reset starts the account over with its money and leverage, its report
 // left as it is.
+func (a *paperAccount) feeRate() float64 {
+ if a.CustomFee && a.FeeRate>=0 && a.FeeRate<=.05 {return a.FeeRate};return paperFeeRate
+}
+
 func (a *paperAccount) reset() {
 	open := a.ReportOpen
+ custom,rate:=a.CustomFee,a.FeeRate
 	*a = newPaperAccount(a.Initial, a.Leverage)
 	a.ReportOpen = open
+ a.CustomFee,a.FeeRate=custom,rate
 }
 
 // fix makes an account read from a file one to trade with.
@@ -319,7 +332,7 @@ func (a *paperAccount) liquidation(sym string) (at float64, falling bool) {
 
 // add opens a position of qty in sym on side at price, the fee paid.
 func (a *paperAccount) add(sym string, side int, qty, price float64, t int64) {
-	fee := qty * price * paperFeeRate
+	fee := qty * price * a.feeRate()
 	a.Cash -= fee
 	a.Seq++
 	a.Positions = append(a.Positions, paperPosition{ID: a.Seq, Symbol: sym, Side: side, Qty: qty, Entry: price, Fee: fee, Time: t})
@@ -339,12 +352,12 @@ func (a *paperAccount) close(id int, price float64, t int64, why paperExit) bool
 		return false
 	}
 	gross := p.gain(price)
-	fee := p.Qty * price * paperFeeRate
+	fee := p.Qty * price * a.feeRate()
 	a.Cash += gross - fee
 	a.Trades = append(a.Trades, paperTrade{
 		ID: len(a.Trades) + 1, Symbol: p.Symbol, Side: p.Side, Qty: p.Qty, Entry: p.Entry, Exit: price,
 		Fee: p.Fee + fee, PnL: gross - p.Fee - fee, ReturnPct: p.movePct(price),
-		EntryTime: p.Time, ExitTime: t, Why: why,
+		EntryTime: p.Time, ExitTime: t, Why: why, PositionID:p.ID, SL:p.SL, TP:p.TP, EntrySnapshot:p.EntrySnapshot,
 	})
 	sym := p.Symbol
 	a.Positions = slices.DeleteFunc(a.Positions, func(q paperPosition) bool { return q.ID == id })
@@ -370,7 +383,7 @@ func (a *paperAccount) fill(sym string, side int, qty, price float64, t int64) b
 	if side != 1 && side != -1 || !validPrice(price) {
 		return false
 	}
-	qty = min(qty, a.buyingPower(sym, price)/(price*(1+paperFeeRate)))
+	qty = min(qty, a.buyingPower(sym, price)/(price*(1+a.feeRate())))
 	if qty*price < 1e-6 {
 		return false
 	}
@@ -385,7 +398,7 @@ func (a *paperAccount) sizeAt(sym string, size, price float64) float64 {
 	if !validPrice(price) {
 		return 0
 	}
-	return size * a.buyingPower(sym, price) / (price * (1 + paperFeeRate))
+	return size * a.buyingPower(sym, price) / (price * (1 + a.feeRate()))
 }
 
 // reverse closes what is open in sym, all on one side, and opens the other

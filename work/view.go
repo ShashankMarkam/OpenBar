@@ -317,6 +317,7 @@ func (a *application) dialogs(sk skin) {
 		open  func() bool
 		build func(*ui.Theme, palette)
 	}{
+		{func() bool { return a.demoHome }, a.demoHomeDialog},
 		{func() bool { return a.symSearch }, a.symbolSearch},
 		{func() bool { return a.ivq.open }, a.intervalQuick},
 		{func() bool { return a.alertsOpen }, a.alertsDialog},

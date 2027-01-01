@@ -26,6 +26,11 @@ type paperSettings struct {
 	On   bool    `json:",omitempty"`
 	Size float64 `json:",omitempty"`
 	Acct paperAccount
+	ActiveID, NextDemoID, NextReplayID, NextArchiveID uint64
+	ActiveName string
+	Demos []demoProfile `json:",omitempty"`
+	ReplayJournal []demoReplayTrade `json:",omitempty"`
+	ArchiveJournal []demoArchivedTrade `json:",omitempty"`
 }
 
 // paperForm is the bar's order being made: market, a limit or a stop and
@@ -116,7 +121,10 @@ func (a *application) onPrice(sym string, price float64) {
 // changed, and follows the prices of the markets it holds now.
 func (a *application) changePaper(fn func(acct *paperAccount) bool) {
 	before := a.quotedSymbols()
-	if fn(&a.set.Paper.Acct) {
+	acct := &a.set.Paper.Acct
+	oldSeq,oldCount:=acct.Seq,len(acct.Trades)
+	if fn(acct) {
+		a.captureDemoEvents(acct,oldSeq,oldCount,a.symbol,false)
 		a.save()
 	}
 	if !slices.Equal(before, a.quotedSymbols()) {
@@ -244,8 +252,11 @@ func (a *application) resetPaper() {
 		return
 	}
 	open := acct.ReportOpen
+ custom,rate:=acct.CustomFee,acct.FeeRate
+	a.set.Paper.archivePaper()
 	*acct = newPaperAccount(money, acct.Leverage)
 	acct.ReportOpen = open
+ acct.CustomFee,acct.FeeRate=custom,rate
 	f.err = ""
 	a.setPopup(&f.lev, false)
 	a.save()
@@ -283,7 +294,7 @@ func (a *application) buildPaperBar(t *ui.Theme, k palette, compact bool) {
 			a.tradeRow().Children(func() {
 				grip()
 				tradeRegion(a, func() paperPillState {
-					return paperPillState{acct.Cash, a.paperMark(), fmt.Sprint(acct.Marks), acct.holding(), acct.ReportOpen}
+					return paperPillState{acct.Cash, a.paperMark(), fmt.Sprint(acct.Marks), acct.holding()+a.set.Paper.ActiveName, acct.ReportOpen}
 				}, func() { a.paperAccountPill(t, k, compact) })
 				replayDivider(k, compact)
 				a.paperMenuButton(t, k, "paper-lev", leverageText(acct.Leverage), lang.T("杠杆与初始资金"), &f.lev, func() {
@@ -333,6 +344,7 @@ func (a *application) paperAccountPill(t *ui.Theme, k palette, compact bool) {
 	case compact:
 		text = formatWholeUSD(st.Equity)
 	}
+	if !compact && a.set.Paper.ActiveName != "" { text = a.set.Paper.ActiveName + " · " + text }
 	b := ui.ButtonBase().Key("paper-stats").Style(mygostyle.Height(28), mygostyle.Padding(0, 8, 0, 8), mygostyle.NoShrink(true), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Radius(6), mygostyle.Cursor(mygostyle.CursorPointer)).
 		Label(lang.T("模拟交易统计")).Tooltip(lang.T("查看模拟交易绩效与成交记录"))
 	if acct.ReportOpen {

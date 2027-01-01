@@ -396,7 +396,7 @@ func (a *application) cutAt(i int) {
 		return
 	}
 	if starting {
-		r.sim = newPaperAccount(a.set.Paper.Acct.Initial, a.set.Paper.Acct.Leverage)
+		r.sim = a.set.Paper.startDemoReplay()
 	}
 	r.sub, r.subCut, r.stepping = nil, 0, false
 	r.stepGen++
@@ -1013,6 +1013,15 @@ func (a *application) replayStep(by int) bool {
 	}
 	defer func() { a.replayAhead(); a.syncReplays(); a.cell.repaintData(); a.publishUI() }()
 	r := &a.replay
+	oldSeq, oldCount := r.sim.Seq, len(r.sim.Trades)
+	defer func() {
+		// Multiple bars can be advanced at once; only a single bar has
+		// the correct visible exit context for a snapshot.
+		if by == 1 && len(r.sim.Trades) > oldCount {
+			a.captureDemoEvents(&r.sim,oldSeq,oldCount,a.symbol,true)
+		}
+		if a.set.Paper.appendReplay(&r.sim,a.symbol) { a.save() }
+	}()
 	if !r.active || r.stepping || r.restoring() {
 		return false
 	}
@@ -1070,6 +1079,7 @@ func (a *application) exitReplay() {
 // bars as they are now.
 func (a *application) leaveReplay() {
 	r := &a.replay
+	if a.set.Paper.appendReplay(&r.sim, a.symbol) { a.save() }
 	if r.active {
 		if r.ahead != nil {
 			a.atStart = false

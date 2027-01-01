@@ -186,7 +186,7 @@ func (a *application) replayFrom(p *replayPending) {
 	a.creating = nil
 	r := &a.replay
 	if !r.active {
-		*r = replayState{active: true, full: a.bars, sim: newPaperAccount(a.set.Paper.Acct.Initial, a.set.Paper.Acct.Leverage)}
+		*r = replayState{active: true, full: a.bars, sim: a.set.Paper.startDemoReplay()}
 	}
 	r.picking, r.playing, r.pending = false, false, p
 	a.restoreReplay()

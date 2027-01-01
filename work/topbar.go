@@ -157,6 +157,7 @@ func (a *application) toolsButton(t *ui.Theme, k palette) {
 			do                   func()
 		}
 		items := []toolItem{
+			{key:"tool-demo-home", label:"交易工作台",icon:paperIcon,do:a.openDemoHome},
 			{key: "tool-orderbook", label: "盘口深度", shortcut: a.keyOf(cmdOrderBook).String(), icon: orderBookIcon, active: a.set.OrderBook, do: a.toggleOrderBook},
 			{key: "tool-gex", label: "期权 Gamma（GEX）", icon: gexIcon, active: a.set.GEX, do: a.toggleGEX},
 			{key: "tool-screener", label: "技术扫描器", shortcut: a.keyOf(cmdScreener).String(), icon: screenerIcon, active: a.scr.Open, do: a.openScreener},

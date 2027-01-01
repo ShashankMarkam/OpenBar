@@ -180,6 +180,7 @@ func main() {
 		speak(mygo.App.ChosenLocale())
 		show(mygo.App.Locale())
 		a.setMenu()
+		a.demoHome = true
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title: "OpenBar", Width: 1320, Height: 820, MinWidth: 960, MinHeight: 560, StateKey: "main",
 			TitleBarStyle: mygo.TitleBarHidden, TitleBarHeight: tabBarHeight,
