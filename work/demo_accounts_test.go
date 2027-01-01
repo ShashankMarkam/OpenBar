@@ -60,3 +60,30 @@ func TestDemoDashboardOpensAndCloses(t *testing.T){
 	click(t,tt,"打开图表")
 	if a.demoHome {t.Fatal("dashboard did not close")}
 }
+
+func TestDemoArchiveAndCommission(t *testing.T) {
+	p := paperSettings{Acct: newPaperAccount(5000, 1)}
+	p.initDemo()
+	p.Acct.CustomFee, p.Acct.FeeRate = true, 0
+	if !p.Acct.open("FX:EURUSD", 1, .1, 100, 1000) {
+		t.Fatal("open failed")
+	}
+	if !p.Acct.closeAll("FX:EURUSD", 0, 110, 2000, exitManual) {
+		t.Fatal("close failed")
+	}
+	if got := p.Acct.Trades[0].Fee; got != 0 {
+		t.Fatalf("zero commission produced fee %v", got)
+	}
+	p.archivePaper()
+	p.Acct.reset()
+	rows := p.journal(p.ActiveID)
+	if len(rows) != 1 || rows[0].Trade.PnL <= 0 {
+		t.Fatalf("reset lost the archived trade: %+v", rows)
+	}
+	if !p.Acct.CustomFee || p.Acct.FeeRate != 0 {
+		t.Fatal("reset lost custom commission setting")
+	}
+	if replay := p.startDemoReplay(); !replay.CustomFee || replay.FeeRate != 0 {
+		t.Fatal("replay did not inherit commission setting")
+	}
+}
