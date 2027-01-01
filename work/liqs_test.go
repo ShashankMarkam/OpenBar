@@ -1,0 +1,179 @@
+package main
+
+import (
+	"context"
+	"math"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"candle/deriv"
+	"candle/market"
+)
+
+// fakeLiqs is a perpetual's liquidation stream: what the test sends on it.
+type fakeLiqs struct{ in chan market.ForceOrder }
+
+func (f fakeLiqs) StreamForceOrders(ctx context.Context, _ string, fn func(market.ForceOrder)) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case o := <-f.in:
+			fn(o)
+		}
+	}
+}
+
+// 订单流 › 爆仓 on BTCUSDT.P's minute bars: added from the list, it follows
+// the liquidations, keeping those come in time once each; the pane has each
+// bar's, longs' below zero, from the bar the stream began in; the legend
+// has the pace in 15s, 1m and 5m buckets. A 大额爆仓 alert fires on one as
+// large as its threshold, and follows its market with no pane.
+func TestLiquidationPane(t *testing.T) {
+	a := perpApp()
+	a.open("BTCUSDT.P", "1m")
+	a.loading, a.bars, a.stream = false, fakeBars(600, 60_000), live
+	// Start in the final minute of a 5m bucket, just before all three
+	// legend windows roll over. All events and the chart share this clock.
+	boundary := time.UnixMilli(a.bars[599].T).Truncate(5 * time.Minute).Add(5 * time.Minute).UnixMilli()
+	now := boundary - 500
+	shift := boundary - 60_000 - a.bars[599].T
+	for i := range a.bars {
+		a.bars[i].T += shift
+	}
+	var clock atomic.Int64
+	clock.Store(now)
+	a.liqNow = func() time.Time { return time.UnixMilli(clock.Load()) }
+	feed := fakeLiqs{make(chan market.ForceOrder)}
+	a.liqsOf = func(sym string) (liqSource, bool) { return feed, binancePerp(sym) }
+	t.Cleanup(func() {
+		for _, f := range a.liqs {
+			f.stop()
+		}
+	})
+	posts := make(chan func(), 64)
+	a.post = func(f func()) { posts <- f }
+	a.spawn = func(f func()) { go f() }
+	var desk []string
+	a.notifyDesktop = func(_, body string) { desk = append(desk, body) }
+	tt := newTester(a, true)
+	click(t, tt, "指标")
+	click(t, tt, "搜索指标")
+	tt.Type("爆仓")
+	tt.Frame()
+	click(t, tt, "添加 LIQ")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	f := a.liqs["BTCUSDT.P"]
+	if f == nil {
+		t.Fatal("no stream followed")
+	}
+	price := a.bars[599].C
+	// send tells of o, and runs what comes in after till it is quiet: the
+	// watchlist's work comes in too.
+	send := func(o market.ForceOrder) {
+		t.Helper()
+		feed.in <- o
+		for quiet := false; !quiet; {
+			select {
+			case fn := <-posts:
+				fn()
+			case <-time.After(100 * time.Millisecond):
+				quiet = true
+			}
+		}
+		tt.Frame()
+	}
+	// Both orders are in the newest bar and the current pace buckets.
+	long := market.ForceOrder{Symbol: "BTCUSDT.P", T: now - 2000, Sell: true, Price: price, Qty: 300_000 / price}
+	send(long)
+	send(long)                                                                                     // again: one
+	send(market.ForceOrder{Symbol: "BTCUSDT.P", T: now - 120_000, Price: price, Qty: 1})           // too late
+	send(market.ForceOrder{Symbol: "BTCUSDT.P", T: now - 1000, Price: price, Qty: 20_000 / price}) // a short's
+	if len(f.list) != 2 || f.rev != 2 {
+		t.Fatalf("kept %d: %+v", len(f.list), f.list)
+	}
+	ind := &a.indicators[len(a.indicators)-1]
+	s := a.seriesFor(ind)
+	shorts, longs := s.at(0, 599), s.at(1, 599)
+	if math.IsNaN(shorts) || math.IsNaN(longs) || math.Abs(shorts-20_000) > 1e-6 || math.Abs(longs+300_000) > 1e-6 {
+		t.Fatalf("the newest bar: shorts %v, longs %v", shorts, longs)
+	}
+	if !math.IsNaN(s.at(0, 590)) {
+		t.Fatalf("a bar before the stream began: %v", s.at(0, 590))
+	}
+	for _, w := range liqWindows {
+		if !tt.HasText(w.name+" ") || liqPace(f, w.ms, clock.Load()) != deriv.Active {
+			t.Fatalf("no active %s pace in the legend: %v", w.name, tt.Texts())
+		}
+	}
+	if !tt.HasText("活跃") {
+		t.Fatal("no active pace in the legend")
+	}
+	// A cascade: the newest 15 seconds five times the median of those before.
+	for i := int64(1); i <= 4; i++ {
+		f.list = append([]deriv.Liquidation{{ID: "x", T: now/15_000*15_000 - i*15_000, Long: true, Price: price, Qty: 1, Notional: 20_000}}, f.list...)
+	}
+	f.list = append(f.list, deriv.Liquidation{ID: "y", T: now, Long: true, Price: price, Qty: 1, Notional: 300_000})
+	f.rev++
+	a.cell.repaintData()
+	tt.Frame()
+	if !tt.HasText("连环") {
+		t.Fatal("no cascade")
+	}
+	shot(t, tt, "liq-pane")
+
+	// At the boundary all current buckets are empty. A quiet pace is not
+	// a missing legend, even though the very recent liquidations remain.
+	clock.Store(boundary)
+	a.cell.repaintData()
+	tt.Frame()
+	for _, w := range liqWindows {
+		if !tt.HasText(w.name+" ") || liqPace(f, w.ms, clock.Load()) != deriv.Quiet {
+			t.Fatalf("no quiet %s pace in the legend: %v", w.name, tt.Texts())
+		}
+	}
+	if !tt.HasText("安静") || tt.HasText("活跃") || tt.HasText("连环") {
+		t.Fatalf("the quiet legend: %v", tt.Texts())
+	}
+
+	// 大额爆仓, from the alerts dialog.
+	a.openAlerts(0)
+	tt.Frame()
+	a.pickAlertTarget("liq")
+	tt.Frame()
+	if !tt.HasText("单笔爆仓金额不小于阈值（币安每秒只推一笔）") || a.af.price != "250000" {
+		t.Fatalf("the form: %q", a.af.price)
+	}
+	click(t, tt, "创建警报")
+	if n := len(a.set.Alerts); n != 1 || a.set.Alerts[0].Cond != "liq" || a.set.Alerts[0].Price != 250_000 {
+		t.Fatalf("alerts: %+v", a.set.Alerts)
+	}
+	shot(t, tt, "liq-alert")
+	a.alertsOpen = false
+	send(market.ForceOrder{Symbol: "BTCUSDT.P", T: now - 500, Price: price, Qty: 100_000 / price})
+	if len(desk) != 0 {
+		t.Fatalf("fired under the threshold: %v", desk)
+	}
+	send(market.ForceOrder{Symbol: "BTCUSDT.P", T: now - 400, Sell: true, Price: price, Qty: 260_000 / price})
+	if len(desk) != 1 || !strings.Contains(desk[0], "多头爆仓 $260.00K") || a.set.Alerts[0].Active {
+		t.Fatalf("fired: %v, active %v", desk, a.set.Alerts[0].Active)
+	}
+	// With the pane gone and the alert fired, the stream stops; an alert
+	// watching keeps it going with no pane.
+	a.deleteIndicator(ind.ID)
+	tt.Frame()
+	if a.liqs["BTCUSDT.P"] != nil {
+		t.Fatal("followed with nothing reading it")
+	}
+	a.set.Alerts[0].Active = true
+	a.save()
+	tt.Frame()
+	if a.liqs["BTCUSDT.P"] == nil {
+		t.Fatal("an alert watching, not followed")
+	}
+}
