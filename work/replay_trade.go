@@ -22,9 +22,10 @@ func (a *application) replayOrder(side int) {
 	if !a.replay.active || len(a.bars) == 0 {
 		return
 	}
+	oldSeq,oldCount:=a.replay.sim.Seq,len(a.replay.sim.Trades)
 	if !a.replay.sim.open("", side, a.orderSize(), a.bars[len(a.bars)-1].C, a.replayAt()) {
 		a.notify(lang.T("可用保证金不够，开不了新仓"), "")
-	}
+	} else { a.captureDemoEvents(&a.replay.sim,oldSeq,oldCount,a.symbol,true) }
 }
 
 // replayFlatten closes every position at the replay's price now.
@@ -33,7 +34,10 @@ func (a *application) replayFlatten() {
 	if !a.replay.active || len(a.bars) == 0 {
 		return
 	}
+	oldSeq,oldCount:=a.replay.sim.Seq,len(a.replay.sim.Trades)
 	a.replay.sim.closeAll("", 0, a.bars[len(a.bars)-1].C, a.replayAt(), exitManual)
+	a.captureDemoEvents(&a.replay.sim,oldSeq,oldCount,a.symbol,true)
+	if a.set.Paper.appendReplay(&a.replay.sim,a.symbol) { a.save() }
 }
 
 // holding is what the account holds, to tell a change of it.
@@ -329,7 +333,7 @@ func (a *application) buildPaperReportDialog(t *ui.Theme, k palette) {
 					st := sim.stats(valued, price)
 
 					ui.Column().Style(mygostyle.Width(mygostyle.Fill)).Children(func() {
-						sub := lang.F("初始资金 %s · 杠杆 %s · 手续费 %s", formatWholeUSD(st.Initial), leverageText(sim.Leverage), "0.04%")
+						sub := lang.F("初始资金 %s · 杠杆 %s · 手续费 %s", formatWholeUSD(st.Initial), leverageText(sim.Leverage), fmt.Sprintf("%.4g%%",sim.feeRate()*100))
 						if !live { // the live account trades many markets
 							base, _ := a.names(reportSymbol)
 							iv, _ := intervalOf(a.interval)
@@ -461,7 +465,12 @@ func (a *application) buildPaperReportDialog(t *ui.Theme, k palette) {
 			}
 			ui.Row().Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(56), mygostyle.NoShrink(true), mygostyle.Padding(0, side), mygostyle.Gap(10), mygostyle.Align(mygostyle.Center), mygostyle.BorderColor(k.line), mygostyle.BorderWidth(1, 0, 0, 0)).Children(func() {
 				finger(ui.Button(lang.T("重置模拟账户")).Key("replay-reset-sim")).OnClick(func() {
-					sim.reset()
+					if !live {
+						a.set.Paper.appendReplay(sim,a.symbol)
+						*sim=a.set.Paper.startDemoReplay()
+						sim.ReportOpen=true
+						a.save()
+					} else { a.set.Paper.archivePaper();sim.reset() }
 					a.publishUI()
 					if live {
 						a.save()

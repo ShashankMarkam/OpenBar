@@ -518,6 +518,7 @@ func parseSettings(data []byte) settings {
 		s.AutoTrade.SignalMessage = defaultSignalMessage
 	}
 	s.Paper.Acct.fix()
+	s.Paper.initDemo()
 	fixKept(&s)
 	fixTabs(&s)
 	fixWindows(&s)

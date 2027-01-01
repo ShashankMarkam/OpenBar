@@ -439,6 +439,7 @@ func (a *application) tabBar(t *ui.Theme, k palette, bar ui.TitleBar) {
 	}
 	// Left to right in every language, as the window's own buttons.
 	ui.Row().Key("tab-bar").Direction(ui.LeftToRight).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(max(bar.Height, tabBarHeight)), mygostyle.NoShrink(true), mygostyle.Padding(0, bar.Right, 0, left), mygostyle.Align(mygostyle.End), mygostyle.Background(k.strip)).Children(func() {
+		ui.Button(lang.T("交易工作台")).Key("demo-home-button").OnClick(a.openDemoHome)
 		lit := ui.NewSignal(false) // the tab before is shown or hovered: no line between
 		for i := range a.tabs {
 			lit = a.tabButton(t, k, i, lit)

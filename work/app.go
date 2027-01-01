@@ -47,6 +47,7 @@ const (
 // application is the window's state. Everything here belongs to the main
 // thread: background work hands its results over with post.
 type application struct {
+	demoHome bool
 	bin       market.Binance
 	yahoo     market.Yahoo      // CME futures and US stocks
 	sina      market.Backup     // US stocks, when usSource says
