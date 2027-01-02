@@ -177,6 +177,11 @@ type settings struct {
 	SyncAt  time.Time `json:",omitzero"`
 	// Paper is the live paper trading's: see paper_live.go.
 	Paper paperSettings
+	// Accounts is the local demo account book: see accounts.go. Paper.Acct
+	// mirrors the active account's ledger for files from older builds.
+	Accounts accountBook `json:",omitempty"`
+	// LaunchCharts opens the last chart workspace instead of Home on launch.
+	LaunchCharts bool `json:",omitempty"`
 	// RealBarX and RealBarY keep the real-trading toolbar where it was
 	// dragged, as a fraction of the room across and down the chart; the
 	// defaults (0.5, 1) dock it bottom-centre. See real_trading_view.go.
@@ -335,6 +340,9 @@ type tabSettings struct {
 	// Workspace is the saved layout the tab shows, "" for none: one tab or
 	// window at a time has it. It is this machine's own: see tabItem.
 	Workspace string `json:",omitempty"`
+	// Kind identifies a workspace page. Tab still points to the last chart
+	// tab when a page is open, for compatibility with older settings readers.
+	Kind string `json:",omitempty"`
 }
 
 // savedSettings are what the file holds: the settings, and the active
@@ -380,8 +388,13 @@ func settingsPath() string {
 	if err != nil {
 		return ""
 	}
+	if previewProfile() {
+		return filepath.Join(dir, "OpenBar Preview", "settings.json")
+	}
 	return filepath.Join(appDir(dir), "settings.json")
 }
+
+func previewProfile() bool { return os.Getenv("OPENBAR_PREVIEW") == "1" }
 
 // appDir is OpenBar's folder in base. OpenBar was Candle up to 0.6.1: the
 // first time, Candle's folder becomes OpenBar's, with the settings, the
@@ -518,6 +531,11 @@ func parseSettings(data []byte) settings {
 		s.AutoTrade.SignalMessage = defaultSignalMessage
 	}
 	s.Paper.Acct.fix()
+	s.Accounts.fix(&s.Paper.Acct)
+	if s.Paper.Acct.LedgerID == "" {
+		s.Paper.Acct.LedgerID = s.Accounts.active().Ledger.LedgerID
+	}
+	s.Accounts.syncActive(s.Paper.Acct)
 	fixKept(&s)
 	fixTabs(&s)
 	fixWindows(&s)
@@ -578,6 +596,9 @@ func saveSettings(file string, s settings) error {
 		return err
 	}
 	saved := savedSettings{settings: s}
+	if len(saved.Accounts.Accounts) > 0 || saved.Accounts.Version != 0 {
+		saved.Accounts = bookFromSettings(saved.settings)
+	}
 	if vault != nil {
 		for _, v := range saved.vaulted() {
 			switch {

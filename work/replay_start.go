@@ -43,6 +43,10 @@ var replayModes = []replayMode{
 // running to a new start, and keeps mode for the next. For a loop it has both
 // ends picked, the first bar's end on the chart.
 func (a *application) beginReplay(mode string, loop bool) {
+	if a.realTrade.On {
+		a.notify(lang.T("请先关闭实盘交易栏并选择模拟账户，再开始回放。"), "")
+		return
+	}
 	if len(a.live()) < 2 || a.replay.restoring() {
 		return
 	}

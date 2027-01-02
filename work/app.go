@@ -423,6 +423,22 @@ type application struct {
 	openCSV       func() ([]byte, error) // a strategy's inputs to load, nil for none
 	saveXLSX      func(name string, data []byte) (string, error)
 	syncer        syncer
+
+	// Workspace pages (Home, Journal, Analytics), account context and
+	// dialogs: see workspace_ui.go and accounts.go.
+	wsPage         string // "" charts, "home", "journal", "analytics"
+	journal        journalStore
+	journalPos     map[string]string
+	journalErr     string
+	journalBlocked bool
+	ws             wsState
+	rollback       backupRollback
+	savePDF        func(name string, data []byte) (string, error)
+	saveZip        func(name string, data []byte) (string, error)
+	openZip        func() (string, []byte, error)
+	openAttach     func() (string, []byte, error)
+	acctMenu       bool
+	wsTabMenu      bool
 }
 
 func newApplication(set settings, file string, bin market.Binance, post func(func())) *application {
@@ -488,6 +504,10 @@ func newApplication(set settings, file string, bin market.Binance, post func(fun
 		saveCSV:        func(string, []byte) (string, error) { return "", nil },
 		openCSV:        func() ([]byte, error) { return nil, nil },
 		saveXLSX:       func(string, []byte) (string, error) { return "", nil },
+		savePDF:        func(string, []byte) (string, error) { return "", nil },
+		saveZip:        func(string, []byte) (string, error) { return "", nil },
+		openZip:        func() (string, []byte, error) { return "", nil, nil },
+		openAttach:     func() (string, []byte, error) { return "", nil, nil },
 		icons: newIcons("", func(ctx context.Context, kept map[string]string) (map[string]string, error) {
 			return market.CoinIcons(ctx, bin.HTTP, kept)
 		}, bin.Icon),
@@ -529,6 +549,10 @@ func newApplication(set settings, file string, bin market.Binance, post func(fun
 	a.books = map[string]*bookFeed{}
 	for _, ts := range set.Tabs {
 		t := &tab{tabSettings: ts}
+		if ts.Kind != "" {
+			a.tabs = append(a.tabs, t)
+			continue
+		}
 		if len(ts.Charts) == 0 { // a tab the file left empty
 			t.Charts = []chartSettings{{Symbol: "BTCUSDT", Interval: "1h"}}
 		}
@@ -552,6 +576,12 @@ func newApplication(set settings, file string, bin market.Binance, post func(fun
 	a.syncer.http, a.syncer.google = &http.Client{Timeout: time.Minute}, googleLive
 	a.restoreAutoRuns()
 	a.post = func(fn func()) { post(func() { a.in(a.mainWindow(), fn); a.publishUI() }) }
+	a.ws = defaultWSState()
+	a.syncBook()
+	a.loadJournal()
+	a.importLegacyJournal()
+	a.attachActiveHook()
+	a.rebuildJournalPos()
 	return a
 }
 
@@ -599,6 +629,11 @@ func (a *application) start() {
 	a.opening = false
 	a.syncPanels()
 	a.openHiddenTabs()
+	if !a.set.LaunchCharts {
+		a.openPage("home")
+	} else {
+		a.ensurePage("home")
+	}
 	a.watchQuotes()
 	a.loadAll()
 	a.loadPerps()

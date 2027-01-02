@@ -122,9 +122,10 @@ func (a *application) leaveSubSteps() {
 	}
 	b := r.bucket(r.subCut)
 	for i := r.subCut + 1; i < len(r.sub) && r.bucket(i) == b; i++ {
-		r.sim.onBar("", r.sub[i])
+		r.tradeThrough(r.sub[i])
 	}
 	r.sub, r.subCut, r.cut = nil, 0, b
+	r.restoredSub = false
 	a.bars = slices.Clone(r.full[:b+1])
 }
 
@@ -252,6 +253,17 @@ func (a *application) startSubSteps(sub []market.Bar, from int64) {
 	r := &a.replay
 	r.stepping = false
 	c := r.cut
+	if r.restoredSub {
+		at := r.sub[r.subCut].T
+		future := firstBarAt(sub, at+1)
+		if future < len(sub) {
+			r.sub = append(slices.Clone(r.sub[:r.subCut+1]), sub[future:]...)
+			r.restoredSub = false
+		} else {
+			a.notify(lang.T("暂时无法加载回放所需的细粒度 K 线"), "")
+		}
+		return
+	}
 	if r.subbed() && len(sub) > 0 && sub[len(sub)-1].T > r.sub[r.subCut].T {
 		at := r.sub[r.subCut].T
 		r.sub = append(slices.Clone(r.sub[:firstBarAt(r.sub, sub[0].T)]), sub...)
